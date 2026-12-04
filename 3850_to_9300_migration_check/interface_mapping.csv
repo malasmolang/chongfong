@@ -1,0 +1,4 @@
+old_interface,new_interface
+GigabitEthernet1/0/1,GigabitEthernet1/0/1
+GigabitEthernet1/0/2,GigabitEthernet1/0/2
+TenGigabitEthernet1/1/1,TenGigabitEthernet1/1/2

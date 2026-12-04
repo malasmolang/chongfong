@@ -1,0 +1,24 @@
+Reference: ACCESS-01.txt
+Generated: ACCESS-01_9300.cfg
+Comparison: exact command text within its configuration hierarchy.
+Ignores ordinary comments, blank lines, end, capture wrappers and command order.
+Parent context headings are labels, not additional differences.
+
+REFERENCE ONLY (3850, missing from 9300)
+Command occurrences: 3
+======================================================================
+
+[GLOBAL]
+  version 16.12
+  router ospf 100
+
+[router ospf 100]
+  router-id 192.168.10.1
+
+GENERATED ONLY (9300, absent from 3850)
+Command occurrences: 2
+======================================================================
+
+[GLOBAL]
+  no ip domain lookup
+  spanning-tree mode rapid-pvst
