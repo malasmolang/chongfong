@@ -6,7 +6,11 @@ import sys
 from pathlib import Path
 from collections import OrderedDict, Counter
 
-MARKERS = ('{{HOSTNAME}}', '{{VLANS}}', '{{SVIS}}', '{{INTERFACES}}')
+def is_default_route(command):
+    """Match static IPv4/IPv6 default routes, including named VRFs."""
+    return re.match(
+        r'^(?:ip\s+route(?:\s+vrf\s+\S+)?\s+0\.0\.0\.0\s+0\.0\.0\.0|'
+        r'ipv6\s+route(?:\s+vrf\s+\S+)?\s+::/0)\s+\S', command) is not None
 
 def sections(text):
     """Yield top-level commands and indented children; keep banners opaque."""
@@ -59,13 +63,11 @@ def clean_capture(text):
 
 
 def extract(text):
-    hostname = None
     vlans, svis, interfaces = OrderedDict(), OrderedDict(), OrderedDict()
+    default_routes = []
     for block in sections(text):
         header = block[0]
-        if header.startswith('hostname '):
-            hostname = header.split(maxsplit=1)[1]
-        elif re.fullmatch(r'vlan\s+[\d,\- ]+', header):
+        if re.fullmatch(r'vlan\s+[\d,\- ]+', header):
             vlans[header] = block
         elif header.startswith('interface '):
             name = header.split(maxsplit=1)[1]
@@ -75,38 +77,34 @@ def extract(text):
             if name in target:
                 raise ValueError('Duplicate interface: ' + name)
             target[name] = block
-    if not hostname:
-        raise ValueError('No hostname found; supply complete show running-config output.')
-    return hostname, vlans, svis, interfaces
+        elif is_default_route(header):
+            default_routes.append(header)
+    if not any((vlans, svis, interfaces, default_routes)):
+        raise ValueError('No VLANs, SVIs, interfaces or default routes found in source configuration.')
+    return vlans, svis, interfaces, default_routes
 
 
 def render_blocks(blocks):
     return '\n!\n'.join('\n'.join(b) for b in blocks.values())
 
 
-def migrate(source, template):
+def migrate(source, baseline=None):
+    """Combine baseline commands with the selected source configuration blocks."""
     source = clean_capture(source)
-    hostname, vlans, svis, interfaces = extract(source)
+    vlans, svis, interfaces, default_routes = extract(source)
     warnings = []
-    if re.search(r'(?m)^\s*--More--', source):
-        raise ValueError('Paginated capture detected; capture again with terminal length 0.')
-    for marker in MARKERS:
-        if len(re.findall(r'(?m)^' + re.escape(marker) + r'[ \t]*$', template)) != 1:
-            raise ValueError('Template must contain exactly one standalone ' + marker)
-    # Require baseline global settings only; avoid duplicate or implicit interface overrides.
-    for block in sections(template):
-        if re.match(r'^(hostname\s|interface\s|vlan\s+\d)', block[0]):
-            raise ValueError('Baseline contains a conflicting managed section: ' + block[0])
-        if block[0].strip() == 'end':
-            raise ValueError('Omit end from baseline; script appends it.')
-    migrated = interfaces  # Identical port mapping: preserve interface blocks.
     if not vlans:
         warnings.append('No explicit VLAN definitions found; obtain VLAN database separately if needed.')
     warnings.append('Review interface commands, VLANs, stack/uplink layout, channel groups, VRFs, ACLs, QoS, routing and other global dependencies before deployment.')
-    replacements = dict(zip(MARKERS, ['hostname ' + hostname, render_blocks(vlans), render_blocks(svis), render_blocks(migrated)]))
-    pattern = r'(?m)^(' + '|'.join(map(re.escape, MARKERS)) + r')[ \t]*$'
-    output = re.sub(pattern, lambda match: replacements[match.group(1)], template)
-    return output.rstrip() + '\n!\nend\n', warnings, (len(vlans), len(svis), len(migrated))
+    # Baseline commands come first so source blocks can use their dependencies.
+    # Ignore top-level terminators; banner payload (including "end") stays intact.
+    baseline_text = '\n!\n'.join(
+        '\n'.join(block) for block in sections(clean_capture(baseline or ''))
+        if block[0] != 'end')
+    parts = [baseline_text, render_blocks(vlans), render_blocks(svis),
+             render_blocks(interfaces), '\n'.join(default_routes)]
+    output = '\n!\n'.join(part for part in parts if part)
+    return output.rstrip() + '\n!\nend\n', warnings, (len(vlans), len(svis), len(interfaces), len(default_routes))
 
 
 
@@ -166,6 +164,7 @@ def compare_configs(reference, generated, reference_name, generated_name):
         f'Reference: {reference_name}\nGenerated: {generated_name}\n'
         'Comparison: exact command text within its configuration hierarchy.\n'
         'Ignores ordinary comments, blank lines, end, capture wrappers and command order.\n'
+        'Source settings outside VLANs, SVIs, interfaces and static default routes are intentionally excluded.\n'
         'Parent context headings are labels, not additional differences.',
         format_difference('REFERENCE ONLY (3850, missing from 9300)', removed),
         format_difference('GENERATED ONLY (9300, absent from 3850)', added),
@@ -181,7 +180,8 @@ def write_file(path, content, force):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-dir', type=Path, required=True)
-    parser.add_argument('--baseline', type=Path, required=True)
+    parser.add_argument('--baseline', type=Path,
+                        help='Optional plain configuration prepended to extracted VLANs, SVIs, interfaces and default routes')
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--diff-dir', type=Path, required=True)
     parser.add_argument('--force', action='store_true', help='Overwrite existing generated files/reports')
@@ -193,8 +193,8 @@ def main():
             raise ValueError('Source, output and diff folders must be different')
         if not source_dir.is_dir():
             raise ValueError(f'Source directory does not exist: {source_dir}')
-        baseline = args.baseline.resolve()
-        template = baseline.read_text(encoding='utf-8-sig')
+        baseline = args.baseline.resolve() if args.baseline is not None else None
+        baseline_text = baseline.read_text(encoding='utf-8-sig') if baseline is not None else None
         sources = sorted(p for p in source_dir.iterdir()
                          if p.is_file() and p.suffix.lower() in {'.txt', '.cfg', '.conf'}
                          and p.resolve() != baseline)
@@ -206,7 +206,9 @@ def main():
         stems = [p.stem.casefold() for p in sources]
         if len(stems) != len(set(stems)):
             raise ValueError('Source filenames have duplicate stems; rename them before migration')
-        protected = {baseline, *(p.resolve() for p in sources)}
+        protected = {p.resolve() for p in sources}
+        if baseline is not None:
+            protected.add(baseline)
     except (OSError, ValueError) as exc:
         parser.exit(1, f'ERROR: {exc}\n')
 
@@ -221,14 +223,15 @@ def main():
                 if target.exists() and not args.force:
                     raise FileExistsError(f'{target} already exists; use --force to overwrite')
             reference = source_path.read_text(encoding='utf-8-sig')
-            generated, warnings, counts = migrate(reference, template)
+            generated, warnings, counts = migrate(reference, baseline_text)
             report, removed, added = compare_configs(reference, generated,
                                                        source_path.name, output_path.name)
             write_file(output_path, generated, args.force)
             write_file(diff_path, report, args.force)
             successes += 1
             print(f'OK {source_path.name}: {counts[0]} VLAN blocks, {counts[1]} SVIs, '
-                  f'{counts[2]} interfaces; {removed} reference-only, {added} generated-only')
+                  f'{counts[2]} interfaces, {counts[3]} default routes; '
+                  f'{removed} reference-only, {added} generated-only')
             for warning in warnings:
                 print(f'  WARNING: {warning}', file=sys.stderr)
         except (OSError, ValueError, KeyError) as exc:
